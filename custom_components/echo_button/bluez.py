@@ -23,6 +23,7 @@ _AGENT_PATH = "/echo_button/agent"
 CALL_TIMEOUT = 30.0  # dbus-fast has no call timeout of its own
 PAIR_TIMEOUT = 30.0
 CLEANUP_TIMEOUT = 5.0
+ABUTTON_SERVICE_UUID = "0e5a1000-a8b9-4c3b-9d1a-ab7ff0ab7700"  # abutton.SERVICE_UUID
 
 
 class BluezError(Exception):
@@ -179,6 +180,21 @@ class Bluez:
         return (await self.objects()).get(path, {}).get(DEVICE)
 
 
+_CANDIDATE_PROPS = ("Name", "Class", "UUIDs")
+
+
+def is_stock_button(dev: dict) -> bool:
+    """Whether a BlueZ device record is an Echo Button on the stock firmware.
+
+    The name alone isn't enough: an AButton keeps the stock "EchoBtn..." name and, being
+    BLE, keeps advertising, so any discovery (HA's own LE scanning included) gives it an
+    RSSI. Only a Classic inquiry sets Class, and an AButton never answers one.
+    """
+    return (str(dev.get("Name", "")).startswith(NAME_PREFIX)
+            and "Class" in dev
+            and ABUTTON_SERVICE_UUID not in [str(u).lower() for u in dev.get("UUIDs", [])])
+
+
 async def paired_buttons() -> list[tuple[str, str]]:
     """(address, name) of Echo Buttons that BlueZ already has a pairing for."""
     bz = await Bluez.connect()
@@ -252,8 +268,9 @@ async def pair_new_button(timeout: float = 45.0) -> tuple[str, str]:
     try:
         objects = await bz.objects()
         adapter = first_adapter(objects)
-        names: dict[str, str] = {
-            path: str(dev.get("Name", ""))
+        # What BlueZ knows of each device: Name, Class (set by a Classic inquiry), UUIDs.
+        props: dict[str, dict] = {
+            path: {k: dev[k] for k in _CANDIDATE_PROPS if k in dev}
             for path, ifaces in objects.items()
             if (dev := ifaces.get(DEVICE))
         }
@@ -263,10 +280,12 @@ async def pair_new_button(timeout: float = 45.0) -> tuple[str, str]:
         candidates: asyncio.Queue[str] = asyncio.Queue()
 
         def consider(path: str) -> None:
-            if names.get(path, "").startswith(NAME_PREFIX):
-                _LOGGER.debug("Discovery: %s %s, %s", names[path], path,
-                              "answering" if path in in_range else "not answering discovery")
-                if path in in_range:
+            dev = props.get(path, {})
+            if str(dev.get("Name", "")).startswith(NAME_PREFIX):
+                _LOGGER.debug("Discovery: %s %s, %s, %s", dev["Name"], path,
+                              "answering" if path in in_range else "not answering discovery",
+                              "stock" if is_stock_button(dev) else "not stock (AButton or BLE only)")
+                if path in in_range and is_stock_button(dev):
                     candidates.put_nowait(path)
 
         def on_message(msg: Message) -> None:
@@ -276,17 +295,17 @@ async def pair_new_button(timeout: float = 45.0) -> tuple[str, str]:
                 path, ifaces = msg.body
                 if DEVICE in ifaces:
                     dev = unwrap(ifaces[DEVICE])
-                    names[path] = str(dev.get("Name", ""))
+                    props[path] = {k: dev[k] for k in _CANDIDATE_PROPS if k in dev}
                     if "RSSI" in dev:
                         in_range.add(path)
                     consider(path)
             elif msg.member == "PropertiesChanged" and msg.body[0] == DEVICE:
                 changed = unwrap(msg.body[1])
-                if "Name" in changed:
-                    names[msg.path] = str(changed["Name"])
+                props.setdefault(msg.path, {}).update(
+                    (k, changed[k]) for k in _CANDIDATE_PROPS if k in changed)
                 if "RSSI" in changed:
                     in_range.add(msg.path)
-                if "RSSI" in changed or "Name" in changed:
+                if any(k in changed for k in ("RSSI", *_CANDIDATE_PROPS)):
                     consider(msg.path)
 
         bz.bus.add_message_handler(on_message)
@@ -314,7 +333,7 @@ async def pair_new_button(timeout: float = 45.0) -> tuple[str, str]:
             except TimeoutError as err:
                 raise ButtonNotFoundError("no Echo Button in pairing mode found") from err
             dev = await bz.device_properties(path)
-            if dev is None:
+            if dev is None or not is_stock_button(dev):
                 continue
             if dev.get("Paired"):
                 _LOGGER.info("Removing old pairing for %s so it can be paired again", dev["Address"])

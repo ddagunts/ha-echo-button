@@ -128,3 +128,16 @@ def test_power_settings():
     with pytest.raises(ValueError, match="bytes"):
         A.Power.decode(bytes([1, 0x7F, 0]))
 
+
+
+def test_only_stock_buttons_are_pairing_candidates():
+    """An AButton keeps the stock name and advertises over BLE; pairing must not pick it."""
+    from echo_button.abutton import SERVICE_UUID
+    from echo_button.bluez import ABUTTON_SERVICE_UUID, is_stock_button
+
+    assert ABUTTON_SERVICE_UUID == SERVICE_UUID
+    assert is_stock_button({"Name": "EchoBtnABC", "Class": 0x50A})                    # answered an inquiry
+    assert not is_stock_button({"Name": "EchoBtnABC"})                                # BLE adverts only
+    assert not is_stock_button({"Name": "EchoBtnABC", "Class": 0x50A,
+                                "UUIDs": [SERVICE_UUID.upper()]})                     # AButton, stale Class
+    assert not is_stock_button({"Name": "Speaker", "Class": 0x240404})
